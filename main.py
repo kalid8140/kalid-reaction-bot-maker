@@ -26,6 +26,14 @@ ADMIN_IDS = [
 
 DB_PATH = os.getenv("DB_PATH", "reaction_maker.db")
 
+REQUIRED_CHANNELS = [
+    ("Kalid Football", "@KalidFootball"),
+    ("Kalid Sports News", "@KalidSportsNews"),
+    ("Oduu Sport", "@oduu_sport01"),
+    ("ETC Arsenal", "@ETC_ARSENAL"),
+    ("Arsenal America", "@arsenal_america"),
+]
+
 EMOJIS = ["👍", "❤️", "🔥", "😍", "👏", "😂"]
 MAX_SELECTION = 6
 
@@ -76,20 +84,16 @@ async def save_user(user_id):
 
 
 async def save_channel(user_id, chat_id, emojis):
-    emoji_text = ",".join(emojis)
-
     async with db_lock:
         with sqlite3.connect(DB_PATH) as con:
             con.execute("""
                 INSERT INTO channels
                 (user_id, chat_id, emoji, enabled)
                 VALUES (?, ?, ?, 1)
-
                 ON CONFLICT(user_id, chat_id)
-                DO UPDATE SET
-                emoji=excluded.emoji,
-                enabled=1
-            """, (user_id, str(chat_id), emoji_text))
+                DO UPDATE SET emoji=excluded.emoji,
+                              enabled=1
+            """, (user_id, str(chat_id), ",".join(emojis)))
 
 
 async def get_channels(user_id):
@@ -97,12 +101,103 @@ async def get_channels(user_id):
         with sqlite3.connect(DB_PATH) as con:
             return con.execute("""
                 SELECT id, chat_id, emoji, enabled
-                FROM channels
-                WHERE user_id=?
+                FROM channels WHERE user_id=?
             """, (user_id,)).fetchall()
 
 
-# =============== KEYBOARDS ===============
+# =============== MEMBERSHIP SYSTEM ===============
+
+def join_keyboard():
+    buttons = []
+
+    for name, username in REQUIRED_CHANNELS:
+        link = "https://t.me/" + username.lstrip("@")
+
+        buttons.append([
+            InlineKeyboardButton(
+                text=f"📢 Join {name}",
+                url=link
+            )
+        ])
+
+    buttons.append([
+        InlineKeyboardButton(
+            text="✅ Verify Membership",
+            callback_data="verify"
+        )
+    ])
+
+    return InlineKeyboardMarkup(inline_keyboard=buttons)
+
+
+async def check_membership(bot, user_id):
+    for name, username in REQUIRED_CHANNELS:
+        try:
+            member = await bot.get_chat_member(
+                chat_id=username,
+                user_id=user_id
+            )
+
+            if member.status in ("left", "kicked"):
+                return False
+
+            if member.status == "restricted":
+                if not getattr(member, "is_member", False):
+                    return False
+
+        except TelegramAPIError as e:
+            logger.error(
+                "Membership check failed for %s: %s",
+                username, e
+            )
+            return False
+
+    return True
+
+
+async def show_join_message(message):
+    await message.answer(
+        "🔒 <b>CHANNEL MEMBERSHIP REQUIRED</b>\n\n"
+        "To use Reaction Bot Maker, you must join "
+        "all 5 of our Telegram channels.\n\n"
+        "1️⃣ Join all channels below.\n"
+        "2️⃣ Return here.\n"
+        "3️⃣ Press Verify Membership.\n\n"
+        "👇 <b>Join our channels:</b>",
+        reply_markup=join_keyboard()
+    )
+
+
+async def allow_message(message):
+    if await check_membership(
+        message.bot,
+        message.from_user.id
+    ):
+        return True
+
+    await show_join_message(message)
+    return False
+
+
+async def allow_callback(call):
+    if await check_membership(
+        call.bot,
+        call.from_user.id
+    ):
+        return True
+
+    await call.message.answer(
+        "🔒 Please join all 5 channels first.",
+        reply_markup=join_keyboard()
+    )
+    await call.answer(
+        "Join all required channels first!",
+        show_alert=True
+    )
+    return False
+
+
+# =============== MAIN MENU ===============
 
 def main_menu():
     return InlineKeyboardMarkup(inline_keyboard=[
@@ -157,6 +252,13 @@ def emoji_menu(selected):
 async def start(message: Message):
     await save_user(message.from_user.id)
 
+    if not await check_membership(
+        message.bot,
+        message.from_user.id
+    ):
+        await show_join_message(message)
+        return
+
     await message.answer(
         "🤖 <b>REACTION BOT MAKER</b>\n\n"
         "Welcome!\n\n"
@@ -169,17 +271,44 @@ async def start(message: Message):
     )
 
 
+# =============== VERIFY ===============
+
+@router.callback_query(F.data == "verify")
+async def verify_membership(call: CallbackQuery):
+    if await check_membership(
+        call.bot,
+        call.from_user.id
+    ):
+        await call.message.answer(
+            "🎉 <b>VERIFICATION SUCCESSFUL!</b>\n\n"
+            "You have joined all 5 channels.\n"
+            "Welcome to Reaction Bot Maker!",
+            reply_markup=main_menu()
+        )
+        await call.answer("Membership verified!")
+    else:
+        await call.answer(
+            "❌ You have not joined all 5 channels yet.",
+            show_alert=True
+        )
+
+
+# =============== HELP ===============
+
 @router.message(Command("help"))
 async def help_command(message: Message):
+    if not await allow_message(message):
+        return
+
     await message.answer(
         "📖 <b>HOW TO USE</b>\n\n"
         "1. Click Add Channel.\n"
         "2. Send your channel username.\n"
         "3. Select up to 6 emojis.\n"
         "4. Click Finish Selection.\n"
-        "5. Add the bot as channel administrator.\n\n"
-        "Note: Telegram allows a bot to set only "
-        "one reaction per message."
+        "5. Make the bot an administrator in your channel.\n\n"
+        "Telegram allows one reaction per message "
+        "from a bot."
     )
 
 
@@ -187,22 +316,14 @@ async def help_command(message: Message):
 
 @router.callback_query(F.data == "home")
 async def home(call: CallbackQuery):
+    if not await allow_callback(call):
+        return
+
     states.pop(call.from_user.id, None)
 
     await call.message.edit_text(
         "🏠 <b>Main Menu</b>",
         reply_markup=main_menu()
-    )
-
-    await call.answer()
-
-
-@router.callback_query(F.data == "help")
-async def help_callback(call: CallbackQuery):
-    await call.message.answer(
-        "📌 Add Channel → Enter username → "
-        "Select emojis → Finish.\n\n"
-        "The bot must be a channel administrator."
     )
     await call.answer()
 
@@ -211,6 +332,9 @@ async def help_callback(call: CallbackQuery):
 
 @router.callback_query(F.data == "add")
 async def add_channel(call: CallbackQuery):
+    if not await allow_callback(call):
+        return
+
     states[call.from_user.id] = {
         "step": "channel"
     }
@@ -219,12 +343,14 @@ async def add_channel(call: CallbackQuery):
         "📢 <b>Send your channel username</b>\n\n"
         "Example: @mychannel"
     )
-
     await call.answer()
 
 
 @router.message(F.text & ~F.text.startswith("/"))
 async def receive_channel(message: Message):
+    if not await allow_message(message):
+        return
+
     user_id = message.from_user.id
     state = states.get(user_id)
 
@@ -238,8 +364,7 @@ async def receive_channel(message: Message):
         or channel.lstrip("-").isdigit()
     ):
         await message.answer(
-            "❌ Invalid channel.\n"
-            "Example: @mychannel"
+            "❌ Invalid channel.\nExample: @mychannel"
         )
         return
 
@@ -250,7 +375,6 @@ async def receive_channel(message: Message):
     await message.answer(
         "❤️ <b>SELECT YOUR REACTIONS</b>\n\n"
         "Choose up to 6 emojis.\n"
-        "You can select more than one.\n\n"
         "Click Finish Selection when ready:",
         reply_markup=emoji_menu([])
     )
@@ -260,8 +384,10 @@ async def receive_channel(message: Message):
 
 @router.callback_query(F.data.startswith("pick:"))
 async def pick_emoji(call: CallbackQuery):
-    user_id = call.from_user.id
-    state = states.get(user_id)
+    if not await allow_callback(call):
+        return
+
+    state = states.get(call.from_user.id)
 
     if not state or state.get("step") != "emoji":
         await call.answer("Please start again.")
@@ -291,18 +417,19 @@ async def pick_emoji(call: CallbackQuery):
     await call.message.edit_reply_markup(
         reply_markup=emoji_menu(selected)
     )
-
     await call.answer(
-        f"Selected: {len(selected)}/{MAX_SELECTION}"
+        f"Selected: {len(selected)}/6"
     )
 
 
-# =============== FINISH ===============
+# =============== FINISH SELECTION ===============
 
 @router.callback_query(F.data == "finish")
 async def finish_selection(call: CallbackQuery):
-    user_id = call.from_user.id
-    state = states.get(user_id)
+    if not await allow_callback(call):
+        return
+
+    state = states.get(call.from_user.id)
 
     if not state or state.get("step") != "emoji":
         await call.answer("Please start again.")
@@ -317,10 +444,11 @@ async def finish_selection(call: CallbackQuery):
         )
         return
 
-    channel = state["channel"]
-
     try:
-        chat = await call.bot.get_chat(channel)
+        chat = await call.bot.get_chat(
+            state["channel"]
+        )
+
         me = await call.bot.get_me()
 
         member = await call.bot.get_chat_member(
@@ -331,26 +459,25 @@ async def finish_selection(call: CallbackQuery):
         if member.status not in ("administrator", "creator"):
             await call.message.answer(
                 "❌ Bot is not an administrator.\n\n"
-                "Add the bot as an administrator "
-                "in your channel and try again."
+                "Add the bot as channel administrator first."
             )
             await call.answer()
             return
 
         await save_channel(
-            user_id,
+            call.from_user.id,
             chat.id,
             selected
         )
 
-        states.pop(user_id, None)
+        states.pop(call.from_user.id, None)
 
         await call.message.answer(
             "✅ <b>CHANNEL CONNECTED!</b>\n\n"
             f"📢 Channel: {chat.title}\n"
-            f"❤️ Selected: {' '.join(selected)}\n\n"
-            "🎲 The bot will randomly choose "
-            "one selected emoji for each new post.\n\n"
+            f"❤️ Reactions: {' '.join(selected)}\n\n"
+            "🎲 One selected emoji will be chosen "
+            "for each new post.\n\n"
             "🟢 Status: Active",
             reply_markup=main_menu()
         )
@@ -359,9 +486,8 @@ async def finish_selection(call: CallbackQuery):
         logger.warning("Setup failed: %s", e)
 
         await call.message.answer(
-            "❌ Could not connect channel.\n\n"
-            "Check the channel username and "
-            "bot administrator permissions."
+            "❌ Could not connect channel.\n"
+            "Check the channel username and permissions."
         )
 
     await call.answer()
@@ -371,6 +497,9 @@ async def finish_selection(call: CallbackQuery):
 
 @router.callback_query(F.data == "list")
 async def list_channels(call: CallbackQuery):
+    if not await allow_callback(call):
+        return
+
     rows = await get_channels(call.from_user.id)
 
     if not rows:
@@ -382,7 +511,6 @@ async def list_channels(call: CallbackQuery):
         return
 
     for row_id, chat_id, emoji_text, enabled in rows:
-
         keyboard = InlineKeyboardMarkup(
             inline_keyboard=[
                 [
@@ -414,6 +542,9 @@ async def list_channels(call: CallbackQuery):
 
 @router.callback_query(F.data.startswith("toggle:"))
 async def toggle_channel(call: CallbackQuery):
+    if not await allow_callback(call):
+        return
+
     row_id = int(call.data.split(":")[1])
 
     async with db_lock:
@@ -427,8 +558,7 @@ async def toggle_channel(call: CallbackQuery):
                 new_status = 0 if row[0] else 1
 
                 con.execute("""
-                    UPDATE channels
-                    SET enabled=?
+                    UPDATE channels SET enabled=?
                     WHERE id=? AND user_id=?
                 """, (
                     new_status,
@@ -444,6 +574,9 @@ async def toggle_channel(call: CallbackQuery):
 
 @router.callback_query(F.data.startswith("delete:"))
 async def delete_channel(call: CallbackQuery):
+    if not await allow_callback(call):
+        return
+
     row_id = int(call.data.split(":")[1])
 
     async with db_lock:
@@ -457,7 +590,6 @@ async def delete_channel(call: CallbackQuery):
         "🗑 Channel deleted.",
         reply_markup=main_menu()
     )
-
     await call.answer("Deleted.")
 
 
@@ -470,17 +602,15 @@ async def channel_post(message: Message):
     async with db_lock:
         with sqlite3.connect(DB_PATH) as con:
             rows = con.execute("""
-                SELECT emoji
-                FROM channels
+                SELECT emoji FROM channels
                 WHERE chat_id=? AND enabled=1
             """, (chat_id,)).fetchall()
 
     if not rows:
         return
 
-    available = rows[0][0].split(",")
-
-    emoji = random.choice(available)
+    emojis = rows[0][0].split(",")
+    emoji = random.choice(emojis)
 
     try:
         await message.bot.set_message_reaction(
@@ -501,19 +631,18 @@ async def channel_post(message: Message):
         )
 
     except TelegramAPIError as e:
-        logger.warning(
-            "Reaction failed for %s: %s",
-            chat_id,
-            e
-        )
+        logger.warning("Reaction failed: %s", e)
 
 
-# =============== ADMIN PANEL ===============
+# =============== ADMIN ===============
 
 @router.message(Command("admin"))
 async def admin_panel(message: Message):
     if message.from_user.id not in ADMIN_IDS:
         await message.answer("⛔ Admin only.")
+        return
+
+    if not await allow_message(message):
         return
 
     async with db_lock:
@@ -580,6 +709,6 @@ app = FastAPI(lifespan=lifespan)
 async def health():
     return {
         "status": "online",
-        "service": "Reaction Bot Maker V2",
-        "version": "2.0"
+        "service": "Reaction Bot Maker V3",
+        "mandatory_join": True
     }
