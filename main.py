@@ -14,20 +14,18 @@ from aiogram.types import (
     InlineKeyboardButton, ReactionTypeEmoji
 )
 from aiogram.client.default import DefaultBotProperties
-from aiogram.enums import ParseMode
+from aiogram.enums import ParseMode, ChatType
 from aiogram.exceptions import TelegramAPIError
 from cryptography.fernet import Fernet, InvalidToken
 
 
-# =============== CONFIG ===============
+# ================= CONFIG =================
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
-
 ADMIN_IDS = [
     int(x) for x in os.getenv("ADMIN_IDS", "").split(",")
     if x.strip().isdigit()
 ]
-
 DB_PATH = os.getenv("DB_PATH", "reaction_maker.db")
 ENCRYPTION_KEY = os.getenv("BOT_TOKEN_ENCRYPTION_KEY", "").strip()
 
@@ -41,6 +39,8 @@ REQUIRED_CHANNELS = [
 
 EMOJIS = ["👍", "❤️", "🔥", "😍", "👏", "😂"]
 MAX_SELECTION = 6
+OWNER_MAX_BOTS = 20
+PROMO_TEXT = "\n\n👉 @kalid_reactionbot 👈"
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -51,55 +51,45 @@ dp.include_router(router)
 
 states = {}
 db_lock = asyncio.Lock()
-
-# Active user-created bots
 running_bots = {}
 
 
-# =============== ENCRYPTION ===============
+# ================= ENCRYPTION =================
 
 def get_cipher():
     if not ENCRYPTION_KEY:
-        raise RuntimeError(
-            "BOT_TOKEN_ENCRYPTION_KEY is missing!"
-        )
-
+        raise RuntimeError("BOT_TOKEN_ENCRYPTION_KEY is missing!")
     try:
         return Fernet(ENCRYPTION_KEY.encode())
-    except Exception as e:
-        raise RuntimeError(
-            "Invalid BOT_TOKEN_ENCRYPTION_KEY"
-        ) from e
+    except Exception as exc:
+        raise RuntimeError("Invalid BOT_TOKEN_ENCRYPTION_KEY") from exc
 
 
 def encrypt_token(token):
-    return get_cipher().encrypt(
-        token.encode()
-    ).decode()
+    return get_cipher().encrypt(token.encode()).decode()
 
 
 def decrypt_token(encrypted):
-    return get_cipher().decrypt(
-        encrypted.encode()
-    ).decode()
+    return get_cipher().decrypt(encrypted.encode()).decode()
 
 
-# =============== DATABASE ===============
+def is_admin(user_id):
+    return user_id in ADMIN_IDS
+
+
+# ================= DATABASE =================
 
 def init_db():
     folder = os.path.dirname(DB_PATH)
-
     if folder:
         os.makedirs(folder, exist_ok=True)
 
     with sqlite3.connect(DB_PATH) as con:
-
         con.execute("""
             CREATE TABLE IF NOT EXISTS users (
                 user_id INTEGER PRIMARY KEY
             )
         """)
-
         con.execute("""
             CREATE TABLE IF NOT EXISTS bots (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -111,12 +101,10 @@ def init_db():
             )
         """)
 
-        # Preserve old channel data while upgrading the table.
         old_columns = [
             row[1] for row in
             con.execute("PRAGMA table_info(channels)").fetchall()
         ]
-
         con.execute("""
             CREATE TABLE IF NOT EXISTS channels_new (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -128,12 +116,8 @@ def init_db():
                 UNIQUE(user_id, bot_id, chat_id)
             )
         """)
-
         if old_columns:
-            bot_column = (
-                "bot_id" if "bot_id" in old_columns else "0"
-            )
-
+            bot_column = "bot_id" if "bot_id" in old_columns else "0"
             con.execute(f"""
                 INSERT OR IGNORE INTO channels_new
                 (id, user_id, bot_id, chat_id, emoji, enabled)
@@ -141,93 +125,94 @@ def init_db():
                        chat_id, emoji, enabled
                 FROM channels
             """)
-
             con.execute("DROP TABLE channels")
-
-        con.execute("""
-            ALTER TABLE channels_new
-            RENAME TO channels
-        """)
-
+        con.execute("ALTER TABLE channels_new RENAME TO channels")
         con.execute("""
             CREATE INDEX IF NOT EXISTS idx_channels_chat
             ON channels(chat_id, bot_id, enabled)
         """)
+        con.execute("""
+            CREATE TABLE IF NOT EXISTS bot_subscribers (
+                bot_id INTEGER NOT NULL,
+                user_id INTEGER NOT NULL,
+                PRIMARY KEY(bot_id, user_id)
+            )
+        """)
+
+
+async def db_fetchall(query, params=()):
+    async with db_lock:
+        with sqlite3.connect(DB_PATH) as con:
+            return con.execute(query, params).fetchall()
 
 
 async def save_user(user_id):
     async with db_lock:
         with sqlite3.connect(DB_PATH) as con:
-            con.execute(
-                "INSERT OR IGNORE INTO users VALUES (?)",
-                (user_id,)
-            )
+            con.execute("INSERT OR IGNORE INTO users VALUES (?)", (user_id,))
 
 
 async def save_bot(user_id, token, username):
     encrypted = encrypt_token(token)
-
     async with db_lock:
         with sqlite3.connect(DB_PATH) as con:
             con.execute("""
-                INSERT INTO bots
-                (user_id, token, username, enabled)
+                INSERT INTO bots (user_id, token, username, enabled)
                 VALUES (?, ?, ?, 1)
             """, (user_id, encrypted, username))
 
 
 async def get_user_bots(user_id):
-    async with db_lock:
-        with sqlite3.connect(DB_PATH) as con:
-            return con.execute("""
-                SELECT id, username, enabled
-                FROM bots
-                WHERE user_id=?
-                ORDER BY id DESC
-            """, (user_id,)).fetchall()
+    return await db_fetchall("""
+        SELECT id, username, enabled FROM bots
+        WHERE user_id=? ORDER BY id DESC
+    """, (user_id,))
 
 
 async def get_bot_record(bot_id, user_id):
-    async with db_lock:
-        with sqlite3.connect(DB_PATH) as con:
-            return con.execute("""
-                SELECT id, user_id, token, username, enabled
-                FROM bots
-                WHERE id=? AND user_id=?
-            """, (bot_id, user_id)).fetchone()
+    rows = await db_fetchall("""
+        SELECT id, user_id, token, username, enabled
+        FROM bots WHERE id=? AND user_id=?
+    """, (bot_id, user_id))
+    return rows[0] if rows else None
+
+
+async def get_all_bots():
+    return await db_fetchall("""
+        SELECT id, user_id, token, username, enabled
+        FROM bots ORDER BY id
+    """)
 
 
 async def get_all_enabled_bots():
-    async with db_lock:
-        with sqlite3.connect(DB_PATH) as con:
-            return con.execute("""
-                SELECT id, token
-                FROM bots
-                WHERE enabled=1
-            """).fetchall()
+    return await db_fetchall(
+        "SELECT id, token FROM bots WHERE enabled=1"
+    )
 
 
 async def set_bot_status(bot_id, user_id, enabled):
     async with db_lock:
         with sqlite3.connect(DB_PATH) as con:
             con.execute("""
-                UPDATE bots SET enabled=?
-                WHERE id=? AND user_id=?
+                UPDATE bots SET enabled=? WHERE id=? AND user_id=?
             """, (enabled, bot_id, user_id))
 
 
 async def delete_bot_record(bot_id, user_id):
     async with db_lock:
         with sqlite3.connect(DB_PATH) as con:
-            con.execute("""
-                DELETE FROM channels
-                WHERE bot_id=? AND user_id=?
-            """, (bot_id, user_id))
-
-            con.execute("""
-                DELETE FROM bots
-                WHERE id=? AND user_id=?
-            """, (bot_id, user_id))
+            con.execute(
+                "DELETE FROM channels WHERE bot_id=? AND user_id=?",
+                (bot_id, user_id)
+            )
+            con.execute(
+                "DELETE FROM bot_subscribers WHERE bot_id=?",
+                (bot_id,)
+            )
+            con.execute(
+                "DELETE FROM bots WHERE id=? AND user_id=?",
+                (bot_id, user_id)
+            )
 
 
 async def save_channel(user_id, bot_id, chat_id, emojis):
@@ -238,86 +223,58 @@ async def save_channel(user_id, bot_id, chat_id, emojis):
                 (user_id, bot_id, chat_id, emoji, enabled)
                 VALUES (?, ?, ?, ?, 1)
                 ON CONFLICT(user_id, bot_id, chat_id)
-                DO UPDATE SET
-                    emoji=excluded.emoji,
-                    enabled=1
-            """, (
-                user_id,
-                bot_id,
-                str(chat_id),
-                ",".join(emojis)
-            ))
+                DO UPDATE SET emoji=excluded.emoji, enabled=1
+            """, (user_id, bot_id, str(chat_id), ",".join(emojis)))
 
 
 async def get_channels(user_id, bot_id):
+    return await db_fetchall("""
+        SELECT id, chat_id, emoji, enabled FROM channels
+        WHERE user_id=? AND bot_id=?
+    """, (user_id, bot_id))
+
+
+async def add_subscriber(bot_id, user_id):
     async with db_lock:
         with sqlite3.connect(DB_PATH) as con:
-            return con.execute("""
-                SELECT id, chat_id, emoji, enabled
-                FROM channels
-                WHERE user_id=? AND bot_id=?
-            """, (user_id, bot_id)).fetchall()
+            con.execute("""
+                INSERT OR IGNORE INTO bot_subscribers(bot_id, user_id)
+                VALUES (?, ?)
+            """, (bot_id, user_id))
 
 
-# =============== MEMBERSHIP ===============
+# ================= MEMBERSHIP =================
 
 def join_keyboard():
     buttons = []
-
     for name, username in REQUIRED_CHANNELS:
-        buttons.append([
-            InlineKeyboardButton(
-                text=f"📢 Join {name}",
-                url="https://t.me/" + username.lstrip("@")
-            )
-        ])
-
-    buttons.append([
-        InlineKeyboardButton(
-            text="✅ Verify Membership",
-            callback_data="verify"
-        )
-    ])
-
-    return InlineKeyboardMarkup(
-        inline_keyboard=buttons
-    )
+        buttons.append([InlineKeyboardButton(
+            text=f"📢 Join {name}",
+            url="https://t.me/" + username.lstrip("@")
+        )])
+    buttons.append([InlineKeyboardButton(
+        text="✅ Verify Membership", callback_data="verify"
+    )])
+    return InlineKeyboardMarkup(inline_keyboard=buttons)
 
 
 async def check_membership(bot, user_id):
     for name, username in REQUIRED_CHANNELS:
         try:
-            member = await bot.get_chat_member(
-                username,
-                user_id
-            )
-
+            member = await bot.get_chat_member(username, user_id)
             if member.status in ("left", "kicked"):
                 return False
-
-            if (
-                member.status == "restricted"
-                and not getattr(member, "is_member", False)
-            ):
+            if member.status == "restricted" and not getattr(member, "is_member", False):
                 return False
-
-        except TelegramAPIError as e:
-            logger.error(
-                "Membership check failed %s: %s",
-                username, e
-            )
+        except TelegramAPIError as exc:
+            logger.error("Membership check failed %s: %s", username, exc)
             return False
-
     return True
 
 
 async def allow_message(message):
-    if await check_membership(
-        message.bot,
-        message.from_user.id
-    ):
+    if await check_membership(message.bot, message.from_user.id):
         return True
-
     await message.answer(
         "🔒 <b>CHANNEL MEMBERSHIP REQUIRED</b>\n\n"
         "Please join all five channels and verify.",
@@ -327,17 +284,9 @@ async def allow_message(message):
 
 
 async def allow_callback(call):
-    if await check_membership(
-        call.bot,
-        call.from_user.id
-    ):
+    if await check_membership(call.bot, call.from_user.id):
         return True
-
-    await call.answer(
-        "Join all required channels first!",
-        show_alert=True
-    )
-
+    await call.answer("Join all required channels first!", show_alert=True)
     await call.message.answer(
         "🔒 Please join all five channels.",
         reply_markup=join_keyboard()
@@ -345,122 +294,78 @@ async def allow_callback(call):
     return False
 
 
-# =============== MENUS ===============
+# ================= MENUS =================
 
-def main_menu():
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [
-            InlineKeyboardButton(
-                text="🤖 Create New Bot",
-                callback_data="create"
-            )
-        ],
-        [
-            InlineKeyboardButton(
-                text="📋 My Bots",
-                callback_data="mybots"
-            )
-        ],
-        [
-            InlineKeyboardButton(
-                text="🔑 Add Bot Token",
-                callback_data="addtoken"
-            )
-        ],
-        [
-            InlineKeyboardButton(
-                text="⚙️ Manage Bots",
-                callback_data="mybots"
-            )
-        ],
-        [
-            InlineKeyboardButton(
-                text="ℹ️ Help",
-                callback_data="help"
-            )
-        ]
-    ])
+def main_menu(user_id=None):
+    rows = [
+        [InlineKeyboardButton(text="🤖 Create New Bot", callback_data="create")],
+        [InlineKeyboardButton(text="📋 My Bots", callback_data="mybots")],
+        [InlineKeyboardButton(text="🔑 Add Bot Token", callback_data="addtoken")],
+        [InlineKeyboardButton(text="⚙️ Manage Bots", callback_data="mybots")],
+        [InlineKeyboardButton(text="ℹ️ Help", callback_data="help")]
+    ]
+    if user_id is not None and is_admin(user_id):
+        rows.append([InlineKeyboardButton(
+            text="📢 Broadcast to All Bots", callback_data="broadcast"
+        )])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 def bot_keyboard(bot_id, enabled):
     return InlineKeyboardMarkup(inline_keyboard=[
-        [
-            InlineKeyboardButton(
-                text="⚙️ Manage",
-                callback_data=f"manage:{bot_id}"
-            )
-        ],
-        [
-            InlineKeyboardButton(
-                text="⏹ Stop Bot" if enabled else "▶️ Start Bot",
-                callback_data=f"switch:{bot_id}"
-            )
-        ],
-        [
-            InlineKeyboardButton(
-                text="🗑 Delete Bot",
-                callback_data=f"deletebot:{bot_id}"
-            )
-        ]
+        [InlineKeyboardButton(text="⚙️ Manage", callback_data=f"manage:{bot_id}")],
+        [InlineKeyboardButton(
+            text="⏹ Stop Bot" if enabled else "▶️ Start Bot",
+            callback_data=f"switch:{bot_id}"
+        )],
+        [InlineKeyboardButton(text="🗑 Delete Bot", callback_data=f"deletebot:{bot_id}")]
     ])
 
 
 def manage_keyboard(bot_id):
     return InlineKeyboardMarkup(inline_keyboard=[
-        [
-            InlineKeyboardButton(
-                text="➕ Add Channel",
-                callback_data=f"addchannel:{bot_id}"
-            )
-        ],
-        [
-            InlineKeyboardButton(
-                text="📋 My Channels",
-                callback_data=f"channels:{bot_id}"
-            )
-        ],
-        [
-            InlineKeyboardButton(
-                text="🏠 Main Menu",
-                callback_data="home"
-            )
-        ]
+        [InlineKeyboardButton(text="➕ Add Channel / Group", callback_data=f"addchannel:{bot_id}")],
+        [InlineKeyboardButton(text="📋 My Channels / Groups", callback_data=f"channels:{bot_id}")],
+        [InlineKeyboardButton(text="🏠 Main Menu", callback_data="home")]
     ])
 
 
 def emoji_menu(selected):
     buttons = []
-
     for emoji in EMOJIS:
         mark = "✅" if emoji in selected else "⬜"
+        buttons.append([InlineKeyboardButton(
+            text=f"{mark} {emoji}", callback_data=f"pick:{emoji}"
+        )])
+    buttons.append([InlineKeyboardButton(text="✅ Finish Selection", callback_data="finish")])
+    buttons.append([InlineKeyboardButton(text="❌ Cancel", callback_data="home")])
+    return InlineKeyboardMarkup(inline_keyboard=buttons)
 
-        buttons.append([
-            InlineKeyboardButton(
-                text=f"{mark} {emoji}",
-                callback_data=f"pick:{emoji}"
-            )
-        ])
 
-    buttons.append([
-        InlineKeyboardButton(
-            text="✅ Finish Selection",
-            callback_data="finish"
+# ================= REACTION HELPERS =================
+
+async def react_to_message(bot, bot_id, message):
+    chat_id = str(message.chat.id)
+    rows = await db_fetchall("""
+        SELECT emoji FROM channels
+        WHERE bot_id=? AND chat_id=? AND enabled=1
+    """, (bot_id, chat_id))
+    emojis = []
+    for row in rows:
+        emojis.extend([x for x in row[0].split(",") if x])
+    if not emojis:
+        return
+    try:
+        await bot.set_message_reaction(
+            chat_id=message.chat.id,
+            message_id=message.message_id,
+            reaction=[ReactionTypeEmoji(type="emoji", emoji=random.choice(emojis))]
         )
-    ])
-
-    buttons.append([
-        InlineKeyboardButton(
-            text="❌ Cancel",
-            callback_data="home"
-        )
-    ])
-
-    return InlineKeyboardMarkup(
-        inline_keyboard=buttons
-    )
+    except TelegramAPIError as exc:
+        logger.warning("Reaction failed for bot %s: %s", bot_id, exc)
 
 
-# =============== BOT RUNTIME ===============
+# ================= CHILD BOT RUNTIME =================
 
 async def start_child_bot(bot_id, token):
     if bot_id in running_bots:
@@ -468,86 +373,46 @@ async def start_child_bot(bot_id, token):
 
     bot = Bot(
         token=token,
-        default=DefaultBotProperties(
-            parse_mode=ParseMode.HTML
-        )
+        default=DefaultBotProperties(parse_mode=ParseMode.HTML)
     )
-
     try:
         await bot.get_me()
         await bot.delete_webhook(drop_pending_updates=True)
-
         child_dp = Dispatcher()
         child_router = Router()
 
+        @child_router.message(CommandStart())
+        async def child_start(message: Message):
+            if message.from_user:
+                await add_subscriber(bot_id, message.from_user.id)
+            await message.answer(
+                "👋 Welcome! You are now subscribed to updates from this bot."
+            )
+
         @child_router.channel_post()
         async def child_channel_post(message: Message):
-            chat_id = str(message.chat.id)
+            await react_to_message(message.bot, bot_id, message)
 
-            async with db_lock:
-                with sqlite3.connect(DB_PATH) as con:
-                    rows = con.execute("""
-                        SELECT emoji FROM channels
-                        WHERE bot_id=? AND chat_id=?
-                        AND enabled=1
-                    """, (bot_id, chat_id)).fetchall()
-
-            if not rows:
+        @child_router.message(F.chat.type.in_({ChatType.GROUP, ChatType.SUPERGROUP}))
+        async def child_group_message(message: Message):
+            if message.from_user and message.from_user.is_bot:
                 return
-
-            all_emojis = []
-
-            for row in rows:
-                all_emojis.extend(row[0].split(","))
-
-            if not all_emojis:
+            if message.text and message.text.startswith("/"):
                 return
-
-            emoji = random.choice(all_emojis)
-
-            try:
-                await message.bot.set_message_reaction(
-                    chat_id=message.chat.id,
-                    message_id=message.message_id,
-                    reaction=[
-                        ReactionTypeEmoji(
-                            type="emoji",
-                            emoji=emoji
-                        )
-                    ]
-                )
-
-                logger.info(
-                    "Child bot %s reacted %s",
-                    bot_id, emoji
-                )
-
-            except TelegramAPIError as e:
-                logger.warning(
-                    "Child reaction failed: %s", e
-                )
+            await react_to_message(message.bot, bot_id, message)
 
         child_dp.include_router(child_router)
 
         async def polling():
             try:
-                await child_dp.start_polling(
-                    bot,
-                    handle_signals=False
-                )
+                await child_dp.start_polling(bot, handle_signals=False)
             finally:
                 await bot.session.close()
 
         task = asyncio.create_task(polling())
-
-        running_bots[bot_id] = {
-            "bot": bot,
-            "task": task
-        }
-
+        running_bots[bot_id] = {"bot": bot, "task": task}
         logger.info("Child bot %s started", bot_id)
         return True
-
     except Exception:
         await bot.session.close()
         logger.exception("Could not start child bot %s", bot_id)
@@ -556,15 +421,11 @@ async def start_child_bot(bot_id, token):
 
 async def stop_child_bot(bot_id):
     runtime = running_bots.pop(bot_id, None)
-
     if not runtime:
         return
-
-    task = runtime["task"]
-    task.cancel()
-
+    runtime["task"].cancel()
     try:
-        await task
+        await runtime["task"]
     except asyncio.CancelledError:
         pass
     except Exception:
@@ -572,834 +433,723 @@ async def stop_child_bot(bot_id):
 
 
 async def start_saved_bots():
-    rows = await get_all_enabled_bots()
-
-    for bot_id, encrypted in rows:
+    for bot_id, encrypted in await get_all_enabled_bots():
         try:
-            token = decrypt_token(encrypted)
-            await start_child_bot(bot_id, token)
-        except (InvalidToken, Exception):
-            logger.exception(
-                "Could not restore child bot %s",
-                bot_id
-            )
+            await start_child_bot(bot_id, decrypt_token(encrypted))
+        except Exception:
+            logger.exception("Could not restore child bot %s", bot_id)
 
 
-# =============== START ===============
+# ================= START / VERIFY =================
 
 @router.message(CommandStart())
 async def start(message: Message):
     await save_user(message.from_user.id)
-
-    if not await check_membership(
-        message.bot,
-        message.from_user.id
-    ):
+    if not await check_membership(message.bot, message.from_user.id):
         await message.answer(
             "🔒 <b>JOIN OUR CHANNELS FIRST</b>\n\n"
-            "Join all five channels to use Kalid Multi-Bot Maker.",
+            "Join all five channels to use Kalid ReactionBot Maker.",
             reply_markup=join_keyboard()
         )
         return
-
     await message.answer(
-        "🤖 <b>KALID MULTI-BOT MAKER</b>\n\n"
-        "Create and manage multiple Telegram Reaction Bots.\n\n"
-        "🤖 Create New Bot\n"
-        "📋 My Bots\n"
-        "⚙️ Manage Bots\n"
-        "🔑 Add Bot Token\n\n"
-        "Choose below:",
-        reply_markup=main_menu()
+        "🤖 <b>KALID REACTION BOT MAKER</b>\n\n"
+        "Create and manage Telegram Reaction Bots.\n\nChoose below:",
+        reply_markup=main_menu(message.from_user.id)
     )
 
 
-# =============== VERIFY ===============
-
 @router.callback_query(F.data == "verify")
 async def verify(call: CallbackQuery):
-    if await check_membership(
-        call.bot,
-        call.from_user.id
-    ):
+    if await check_membership(call.bot, call.from_user.id):
         await call.message.answer(
             "🎉 <b>Verification successful!</b>",
-            reply_markup=main_menu()
+            reply_markup=main_menu(call.from_user.id)
         )
         await call.answer("Verified!")
     else:
-        await call.answer(
-            "Join all five channels first.",
-            show_alert=True
-        )
+        await call.answer("Join all five channels first.", show_alert=True)
 
 
-# =============== CREATE BOT ===============
+# ================= CREATE / ADD TOKEN =================
 
 @router.callback_query(F.data == "create")
 async def create_bot(call: CallbackQuery):
     if not await allow_callback(call):
         return
-
     await call.message.answer(
         "🤖 <b>CREATE NEW BOT</b>\n\n"
-        "1. Open @BotFather on Telegram.\n"
-        "2. Send /newbot.\n"
-        "3. Follow the instructions.\n"
-        "4. Copy the token BotFather gives you.\n"
-        "5. Return here and press Add Bot Token.\n\n"
-        "⚠️ Never share your token with anyone else."
+        "1. Open @BotFather.\n2. Send /newbot.\n"
+        "3. Follow the instructions and copy your token.\n"
+        "4. Return here and press Add Bot Token.\n\n"
+        "⚠️ Never share your token with anyone."
     )
-
     await call.answer()
 
-
-# =============== ADD TOKEN ===============
 
 @router.callback_query(F.data == "addtoken")
 async def add_token(call: CallbackQuery):
     if not await allow_callback(call):
         return
-
-    states[call.from_user.id] = {
-        "step": "token"
-    }
-
+    rows = await get_user_bots(call.from_user.id)
+    if is_admin(call.from_user.id) and len(rows) >= OWNER_MAX_BOTS:
+        await call.answer("Owner limit: maximum 20 bots.", show_alert=True)
+        return
+    states[call.from_user.id] = {"step": "token"}
     await call.message.answer(
         "🔑 <b>ADD BOT TOKEN</b>\n\n"
-        "Paste the token you received from @BotFather.\n\n"
-        "⚠️ Your token will be stored encrypted."
+        "Paste the token from @BotFather.\n"
+        "Your token will be stored encrypted."
     )
-
     await call.answer()
 
-
-# =============== RECEIVE TEXT ===============
 
 @router.message(F.text & ~F.text.startswith("/"))
 async def receive_text(message: Message):
     if not await allow_message(message):
         return
-
     user_id = message.from_user.id
     state = states.get(user_id)
-
     if not state:
         return
 
-    # Add bot token
     if state.get("step") == "token":
         token = message.text.strip()
-
         if ":" not in token or len(token) < 20:
-            await message.answer(
-                "❌ This does not look like a valid bot token."
-            )
+            await message.answer("❌ This does not look like a valid bot token.")
             return
-
         test_bot = Bot(token=token)
-
         try:
             info = await test_bot.get_me()
             username = info.username
-
             await test_bot.session.close()
 
-            await save_bot(
-                user_id,
-                token,
-                username
-            )
+            if BOT_TOKEN and token == BOT_TOKEN:
+                await message.answer("❌ You cannot add the Maker bot as a child bot.")
+                return
 
+            existing = await get_user_bots(user_id)
+            if is_admin(user_id) and len(existing) >= OWNER_MAX_BOTS:
+                states.pop(user_id, None)
+                await message.answer("⛔ You have reached the 20-bot owner limit.")
+                return
+            if any(row[1].lower() == username.lower() for row in existing):
+                await message.answer(f"⚠️ @{username} is already added to your account.")
+                states.pop(user_id, None)
+                return
+
+            await save_bot(user_id, token, username)
             states.pop(user_id, None)
-
-            # Find newly saved bot
             user_bots = await get_user_bots(user_id)
-            new_bot = next(
-                (b for b in user_bots if b[1] == username),
-                None
-            )
-
+            new_bot = next((b for b in user_bots if b[1] == username), None)
             if new_bot:
-                started = await start_child_bot(
-                    new_bot[0],
-                    token
-                )
-
+                started = await start_child_bot(new_bot[0], token)
                 if not started:
-                    await set_bot_status(
-                        new_bot[0],
-                        user_id,
-                        0
-                    )
+                    await set_bot_status(new_bot[0], user_id, 0)
 
             await message.answer(
                 "✅ <b>BOT ADDED SUCCESSFULLY!</b>\n\n"
                 f"🤖 Bot: @{username}\n"
-                "🎉 Your bot has been registered.\n\n"
-                "Open My Bots to manage it.",
-                reply_markup=main_menu()
+                "Open My Bots to configure channels or groups.",
+                reply_markup=main_menu(user_id)
             )
-
         except TelegramAPIError:
             await test_bot.session.close()
-
-            await message.answer(
-                "❌ Invalid token or Telegram connection error.\n"
-                "Please check your BotFather token and try again."
-            )
-
+            await message.answer("❌ Invalid token or Telegram connection error. Try again.")
         except Exception:
             await test_bot.session.close()
             logger.exception("Token processing error")
-
-            await message.answer(
-                "❌ Could not add this bot. Please try again."
-            )
-
+            await message.answer("❌ Could not add this bot. Please try again.")
         return
 
-    # Add channel
     if state.get("step") == "channel":
-        channel = message.text.strip()
-
-        if not (
-            channel.startswith("@")
-            or channel.lstrip("-").isdigit()
-        ):
-            await message.answer(
-                "❌ Invalid channel.\nExample: @mychannel"
-            )
+        destination = message.text.strip()
+        if not (destination.startswith("@") or destination.lstrip("-").isdigit()):
+            await message.answer("❌ Invalid destination. Send @channelusername or a numeric chat ID.")
             return
-
         bot_id = state["bot_id"]
         record = await get_bot_record(bot_id, user_id)
-
         if not record:
             states.pop(user_id, None)
             await message.answer("❌ Bot not found.")
             return
-
         if bot_id not in running_bots:
-            await message.answer(
-                "⏹ This bot is stopped. Start it first."
-            )
+            await message.answer("⏹ This bot is stopped. Start it first.")
             return
-
         child_bot = running_bots[bot_id]["bot"]
-
         try:
-            chat = await child_bot.get_chat(channel)
-
+            chat = await child_bot.get_chat(destination)
             me = await child_bot.get_me()
-
-            member = await child_bot.get_chat_member(
-                chat.id,
-                me.id
-            )
-
-            if member.status not in (
-                "administrator",
-                "creator"
-            ):
+            member = await child_bot.get_chat_member(chat.id, me.id)
+            if member.status not in ("administrator", "creator"):
                 await message.answer(
-                    "❌ This bot is not an administrator "
-                    "in that channel.\n\n"
-                    "Make it a channel administrator first."
+                    "❌ This bot must be an administrator in that channel/group."
                 )
                 return
-
+            if chat.type not in (ChatType.CHANNEL, ChatType.GROUP, ChatType.SUPERGROUP):
+                await message.answer("❌ Only channels and groups are supported.")
+                return
             state["channel"] = str(chat.id)
-            state["channel_title"] = chat.title
+            state["channel_title"] = chat.title or destination
             state["step"] = "emoji"
             state["selected"] = []
-
             await message.answer(
                 "❤️ <b>SELECT REACTIONS</b>\n\n"
-                f"Channel: {chat.title}\n\n"
+                f"Destination: {chat.title or destination}\n"
                 "Choose your emojis:",
                 reply_markup=emoji_menu([])
             )
-
-        except TelegramAPIError as e:
-            logger.warning("Channel check failed: %s", e)
-
+        except TelegramAPIError as exc:
+            logger.warning("Destination check failed: %s", exc)
             await message.answer(
-                "❌ Could not access this channel.\n"
-                "Check the username and bot permissions."
+                "❌ Could not access this channel/group. "
+                "Check its ID and make the bot an administrator."
             )
+        return
 
+    if state.get("step") == "broadcast":
+        text = message.text.strip()
+        if not text:
+            await message.answer("Please send a non-empty message.")
+            return
+        states[user_id] = {"step": "broadcast_confirm", "kind": "text", "text": text}
+        preview = text + PROMO_TEXT
+        await message.answer(
+            "👀 <b>BROADCAST PREVIEW</b>\n\n" + preview +
+            "\n\nSend this message through all registered bots?",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                [InlineKeyboardButton(text="✅ Send Broadcast", callback_data="broadcast_send")],
+                [InlineKeyboardButton(text="❌ Cancel", callback_data="broadcast_cancel")]
+            ])
+        )
+        return
+
+    if state.get("step") == "broadcast_photo_caption":
+        caption = message.text.strip()
+        states[user_id] = {
+            "step": "broadcast_confirm", "kind": "photo",
+            "photo_id": state["photo_id"], "caption": caption
+        }
+        await message.answer(
+            "👀 <b>PHOTO BROADCAST PREVIEW</b>\n\n"
+            f"{caption}{PROMO_TEXT}\n\nSend this photo and caption through all registered bots?",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                [InlineKeyboardButton(text="✅ Send Broadcast", callback_data="broadcast_send")],
+                [InlineKeyboardButton(text="❌ Cancel", callback_data="broadcast_cancel")]
+            ])
+        )
         return
 
 
-# =============== EMOJI SELECTION ===============
+# ================= EMOJI SELECTION =================
 
 @router.callback_query(F.data.startswith("pick:"))
 async def pick_emoji(call: CallbackQuery):
     if not await allow_callback(call):
         return
-
     state = states.get(call.from_user.id)
-
     if not state or state.get("step") != "emoji":
         await call.answer("Start again.")
         return
-
     emoji = call.data.split(":", 1)[1]
-
     if emoji not in EMOJIS:
         await call.answer("Invalid emoji.")
         return
-
     selected = state["selected"]
-
     if emoji in selected:
         selected.remove(emoji)
-
     elif len(selected) < MAX_SELECTION:
         selected.append(emoji)
-
     else:
-        await call.answer(
-            "Maximum 6 emojis.",
-            show_alert=True
-        )
+        await call.answer("Maximum 6 emojis.", show_alert=True)
         return
+    await call.message.edit_reply_markup(reply_markup=emoji_menu(selected))
+    await call.answer(f"{len(selected)}/6 selected")
 
-    await call.message.edit_reply_markup(
-        reply_markup=emoji_menu(selected)
-    )
-
-    await call.answer(
-        f"{len(selected)}/6 selected"
-    )
-
-
-# =============== FINISH CHANNEL SETUP ===============
 
 @router.callback_query(F.data == "finish")
 async def finish_selection(call: CallbackQuery):
     if not await allow_callback(call):
         return
-
     state = states.get(call.from_user.id)
-
     if not state or state.get("step") != "emoji":
         await call.answer("Start again.")
         return
-
     selected = state["selected"]
-
     if not selected:
-        await call.answer(
-            "Select at least one emoji.",
-            show_alert=True
-        )
+        await call.answer("Select at least one emoji.", show_alert=True)
         return
-
-    await save_channel(
-        call.from_user.id,
-        state["bot_id"],
-        state["channel"],
-        selected
-    )
-
-    title = state["channel_title"]
-    bot_id = state["bot_id"]
-
+    await save_channel(call.from_user.id, state["bot_id"], state["channel"], selected)
+    title, bot_id = state["channel_title"], state["bot_id"]
     states.pop(call.from_user.id, None)
-
     await call.message.answer(
-        "✅ <b>CHANNEL CONNECTED!</b>\n\n"
-        f"📢 Channel: {title}\n"
-        f"❤️ Reactions: {' '.join(selected)}\n\n"
-        "🎲 One selected emoji will be chosen "
-        "randomly for each new post.\n\n"
+        "✅ <b>DESTINATION CONNECTED!</b>\n\n"
+        f"📢 {title}\n❤️ Reactions: {' '.join(selected)}\n"
         "🟢 Status: Active",
         reply_markup=manage_keyboard(bot_id)
     )
+    await call.answer("Connected!")
 
-    await call.answer("Channel connected!")
 
-
-# =============== MY BOTS ===============
+# ================= MY BOTS / MANAGEMENT =================
 
 @router.callback_query(F.data == "mybots")
 async def my_bots(call: CallbackQuery):
     if not await allow_callback(call):
         return
-
     rows = await get_user_bots(call.from_user.id)
-
     if not rows:
         await call.message.answer(
-            "📭 You have not added any bots yet.\n\n"
-            "Press Create New Bot to begin.",
-            reply_markup=main_menu()
+            "📭 You have not added any bots yet.",
+            reply_markup=main_menu(call.from_user.id)
         )
         await call.answer()
         return
-
-    await call.message.answer(
-        "📋 <b>MY BOTS</b>\n\n"
-        "Choose a bot to manage:"
-    )
-
+    await call.message.answer("📋 <b>MY BOTS</b>\nChoose a bot:")
     for bot_id, username, enabled in rows:
-        running = bot_id in running_bots
-
-        status = (
-            "🟢 Running"
-            if running and enabled
-            else "🔴 Stopped"
-        )
-
+        running = bot_id in running_bots and bool(enabled)
         await call.message.answer(
-            f"🤖 <b>@{username}</b>\n"
-            f"Status: {status}",
-            reply_markup=bot_keyboard(
-                bot_id,
-                running and enabled
-            )
+            f"🤖 <b>@{username}</b>\nStatus: {'🟢 Running' if running else '🔴 Stopped'}",
+            reply_markup=bot_keyboard(bot_id, running)
         )
-
     await call.answer()
 
-
-# =============== MANAGE BOT ===============
 
 @router.callback_query(F.data.startswith("manage:"))
 async def manage_bot(call: CallbackQuery):
     if not await allow_callback(call):
         return
-
-    bot_id = int(call.data.split(":")[1])
-
-    record = await get_bot_record(
-        bot_id,
-        call.from_user.id
-    )
-
-    if not record:
-        await call.answer(
-            "Bot not found.",
-            show_alert=True
-        )
+    try:
+        bot_id = int(call.data.split(":")[1])
+    except ValueError:
+        await call.answer("Invalid bot.", show_alert=True)
         return
-
+    record = await get_bot_record(bot_id, call.from_user.id)
+    if not record:
+        await call.answer("Bot not found.", show_alert=True)
+        return
     await call.message.answer(
-        f"⚙️ <b>MANAGE @{record[3]}</b>\n\n"
-        "Choose an action:",
+        f"⚙️ <b>MANAGE @{record[3]}</b>\nChoose an action:",
         reply_markup=manage_keyboard(bot_id)
     )
-
     await call.answer()
 
-
-# =============== ADD CHANNEL ===============
 
 @router.callback_query(F.data.startswith("addchannel:"))
 async def add_channel(call: CallbackQuery):
     if not await allow_callback(call):
         return
-
-    bot_id = int(call.data.split(":")[1])
-
-    record = await get_bot_record(
-        bot_id,
-        call.from_user.id
-    )
-
-    if not record:
+    try:
+        bot_id = int(call.data.split(":")[1])
+    except ValueError:
+        await call.answer("Invalid bot.", show_alert=True)
+        return
+    if not await get_bot_record(bot_id, call.from_user.id):
         await call.answer("Bot not found.", show_alert=True)
         return
-
     if bot_id not in running_bots:
-        await call.answer(
-            "Start the bot first.",
-            show_alert=True
-        )
+        await call.answer("Start the bot first.", show_alert=True)
         return
-
-    states[call.from_user.id] = {
-        "step": "channel",
-        "bot_id": bot_id
-    }
-
+    states[call.from_user.id] = {"step": "channel", "bot_id": bot_id}
     await call.message.answer(
-        "📢 <b>ADD CHANNEL</b>\n\n"
-        "Send the channel username.\n"
-        "Example: @mychannel\n\n"
-        "Make sure this bot is an administrator "
-        "in the channel."
+        "📢 <b>ADD CHANNEL OR GROUP</b>\n\n"
+        "Send @channelusername, @groupusername, or numeric chat ID.\n"
+        "Make sure your bot is an administrator there."
     )
-
     await call.answer()
 
-
-# =============== MY CHANNELS ===============
 
 @router.callback_query(F.data.startswith("channels:"))
 async def show_channels(call: CallbackQuery):
     if not await allow_callback(call):
         return
-
-    bot_id = int(call.data.split(":")[1])
-
-    rows = await get_channels(
-        call.from_user.id,
-        bot_id
-    )
-
+    try:
+        bot_id = int(call.data.split(":")[1])
+    except ValueError:
+        await call.answer("Invalid bot.", show_alert=True)
+        return
+    if not await get_bot_record(bot_id, call.from_user.id):
+        await call.answer("Bot not found.", show_alert=True)
+        return
+    rows = await get_channels(call.from_user.id, bot_id)
     if not rows:
-        await call.message.answer(
-            "📭 No channels connected to this bot."
-        )
+        await call.message.answer("📭 No channels/groups connected.")
         await call.answer()
         return
-
     for row_id, chat_id, emoji_text, enabled in rows:
-        keyboard = InlineKeyboardMarkup(
-            inline_keyboard=[
-                [
-                    InlineKeyboardButton(
-                        text="⏹ Stop Channel"
-                        if enabled else "▶️ Start Channel",
-                        callback_data=f"toggle:{row_id}"
-                    )
-                ],
-                [
-                    InlineKeyboardButton(
-                        text="🗑 Delete Channel",
-                        callback_data=f"delete:{row_id}"
-                    )
-                ]
-            ]
-        )
-
+        keyboard = InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(
+                text="⏹ Stop Destination" if enabled else "▶️ Start Destination",
+                callback_data=f"toggle:{row_id}"
+            )],
+            [InlineKeyboardButton(text="🗑 Delete Destination", callback_data=f"delete:{row_id}")]
+        ])
         await call.message.answer(
-            f"📢 <code>{chat_id}</code>\n"
-            f"❤️ {emoji_text.replace(',', ' ')}\n"
+            f"📢 <code>{chat_id}</code>\n❤️ {emoji_text.replace(',', ' ')}\n"
             f"Status: {'🟢 Active' if enabled else '🔴 Stopped'}",
             reply_markup=keyboard
         )
-
     await call.answer()
 
-
-# =============== START / STOP BOT ===============
 
 @router.callback_query(F.data.startswith("switch:"))
 async def switch_bot(call: CallbackQuery):
     if not await allow_callback(call):
         return
-
-    bot_id = int(call.data.split(":")[1])
-
-    record = await get_bot_record(
-        bot_id,
-        call.from_user.id
-    )
-
+    try:
+        bot_id = int(call.data.split(":")[1])
+    except ValueError:
+        await call.answer("Invalid bot.")
+        return
+    record = await get_bot_record(bot_id, call.from_user.id)
     if not record:
         await call.answer("Bot not found.")
         return
-
     if bot_id in running_bots:
         await stop_child_bot(bot_id)
-
-        await set_bot_status(
-            bot_id,
-            call.from_user.id,
-            0
-        )
-
+        await set_bot_status(bot_id, call.from_user.id, 0)
         await call.answer("Bot stopped.")
-
     else:
         try:
             token = decrypt_token(record[2])
         except Exception:
-            await call.answer(
-                "Could not decrypt token.",
-                show_alert=True
-            )
+            await call.answer("Could not decrypt token.", show_alert=True)
             return
-
-        started = await start_child_bot(
-            bot_id,
-            token
-        )
-
-        if started:
-            await set_bot_status(
-                bot_id,
-                call.from_user.id,
-                1
-            )
+        if await start_child_bot(bot_id, token):
+            await set_bot_status(bot_id, call.from_user.id, 1)
             await call.answer("Bot started.")
         else:
-            await call.answer(
-                "Could not start bot. Check its token.",
-                show_alert=True
-            )
-
+            await call.answer("Could not start bot.", show_alert=True)
     await my_bots(call)
 
-
-# =============== DELETE BOT ===============
 
 @router.callback_query(F.data.startswith("deletebot:"))
 async def delete_bot(call: CallbackQuery):
     if not await allow_callback(call):
         return
-
-    bot_id = int(call.data.split(":")[1])
-
-    record = await get_bot_record(
-        bot_id,
-        call.from_user.id
-    )
-
+    try:
+        bot_id = int(call.data.split(":")[1])
+    except ValueError:
+        await call.answer("Invalid bot.")
+        return
+    record = await get_bot_record(bot_id, call.from_user.id)
     if not record:
         await call.answer("Bot not found.")
         return
-
     await stop_child_bot(bot_id)
-
-    await delete_bot_record(
-        bot_id,
-        call.from_user.id
-    )
-
+    await delete_bot_record(bot_id, call.from_user.id)
     await call.message.answer(
-        "🗑 <b>BOT DELETED</b>\n\n"
-        f"@{record[3]} has been deleted from your account.",
-        reply_markup=main_menu()
+        f"🗑 <b>BOT DELETED</b>\n@{record[3]} has been deleted.",
+        reply_markup=main_menu(call.from_user.id)
     )
-
     await call.answer("Deleted.")
 
-
-# =============== CHANNEL START / STOP ===============
 
 @router.callback_query(F.data.startswith("toggle:"))
 async def toggle_channel(call: CallbackQuery):
     if not await allow_callback(call):
         return
-
-    row_id = int(call.data.split(":")[1])
-
+    try:
+        row_id = int(call.data.split(":")[1])
+    except ValueError:
+        await call.answer("Invalid destination.")
+        return
     async with db_lock:
         with sqlite3.connect(DB_PATH) as con:
-            row = con.execute("""
-                SELECT enabled FROM channels
-                WHERE id=? AND user_id=?
-            """, (
-                row_id,
-                call.from_user.id
-            )).fetchone()
-
+            row = con.execute(
+                "SELECT enabled FROM channels WHERE id=? AND user_id=?",
+                (row_id, call.from_user.id)
+            ).fetchone()
             if row:
-                new_status = 0 if row[0] else 1
+                con.execute(
+                    "UPDATE channels SET enabled=? WHERE id=? AND user_id=?",
+                    (0 if row[0] else 1, row_id, call.from_user.id)
+                )
+    await call.answer("Destination status updated.")
+    await call.message.answer("✅ Destination status updated.")
 
-                con.execute("""
-                    UPDATE channels SET enabled=?
-                    WHERE id=? AND user_id=?
-                """, (
-                    new_status,
-                    row_id,
-                    call.from_user.id
-                ))
-
-    await call.answer("Channel status updated.")
-
-    await call.message.answer(
-        "✅ Channel status updated.\n"
-        "Return to My Bots to manage more settings."
-    )
-
-
-# =============== DELETE CHANNEL ===============
 
 @router.callback_query(F.data.startswith("delete:"))
 async def delete_channel(call: CallbackQuery):
     if not await allow_callback(call):
         return
-
-    row_id = int(call.data.split(":")[1])
-
+    try:
+        row_id = int(call.data.split(":")[1])
+    except ValueError:
+        await call.answer("Invalid destination.")
+        return
     async with db_lock:
         with sqlite3.connect(DB_PATH) as con:
-            con.execute("""
-                DELETE FROM channels
-                WHERE id=? AND user_id=?
-            """, (
-                row_id,
-                call.from_user.id
-            ))
-
-    await call.message.edit_text(
-        "🗑 Channel deleted."
-    )
-
+            con.execute(
+                "DELETE FROM channels WHERE id=? AND user_id=?",
+                (row_id, call.from_user.id)
+            )
+    await call.message.edit_text("🗑 Destination deleted.")
     await call.answer("Deleted.")
 
 
-# =============== MAIN BOT REACTIONS ===============
+# ================= MAIN BOT CHANNEL REACTIONS =================
 
 @router.channel_post()
 async def main_channel_post(message: Message):
-    chat_id = str(message.chat.id)
+    await react_to_message(message.bot, 0, message)
 
-    async with db_lock:
-        with sqlite3.connect(DB_PATH) as con:
-            rows = con.execute("""
-                SELECT emoji FROM channels
-                WHERE bot_id=0 AND chat_id=?
-                AND enabled=1
-            """, (chat_id,)).fetchall()
 
-    if not rows:
+# ================= BROADCAST (OWNER ONLY) =================
+
+def broadcast_keyboard():
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="✍️ Send Text", callback_data="broadcast_text")],
+        [InlineKeyboardButton(text="🖼 Send Photo", callback_data="broadcast_photo")],
+        [InlineKeyboardButton(text="🏠 Main Menu", callback_data="home")]
+    ])
+
+
+@router.callback_query(F.data == "broadcast")
+async def broadcast_start(call: CallbackQuery):
+    if not is_admin(call.from_user.id):
+        await call.answer("⛔ Admin only.", show_alert=True)
+        return
+    if not await allow_callback(call):
+        return
+    states.pop(call.from_user.id, None)
+    await call.message.answer(
+        "📢 <b>BROADCAST TO ALL BOTS</b>\n\n"
+        "Choose whether to send text or a photo with caption.\n"
+        "The Maker username will be added to the end.",
+        reply_markup=broadcast_keyboard()
+    )
+    await call.answer()
+
+
+@router.callback_query(F.data == "broadcast_text")
+async def broadcast_text_start(call: CallbackQuery):
+    if not is_admin(call.from_user.id):
+        await call.answer("⛔ Admin only.", show_alert=True)
+        return
+    states[call.from_user.id] = {"step": "broadcast"}
+    await call.message.answer("✍️ Send the broadcast text now.")
+    await call.answer()
+
+
+@router.callback_query(F.data == "broadcast_photo")
+async def broadcast_photo_start(call: CallbackQuery):
+    if not is_admin(call.from_user.id):
+        await call.answer("⛔ Admin only.", show_alert=True)
+        return
+    states[call.from_user.id] = {"step": "broadcast_photo"}
+    await call.message.answer("🖼 Send the photo now. You can add a caption.")
+    await call.answer()
+
+
+@router.message(F.photo)
+async def receive_broadcast_photo(message: Message):
+    user_id = message.from_user.id
+    if not is_admin(user_id):
+        return
+    state = states.get(user_id)
+    if not state or state.get("step") != "broadcast_photo":
+        return
+    photo_id = message.photo[-1].file_id
+    caption = (message.caption or "").strip()
+    states[user_id] = {
+        "step": "broadcast_confirm",
+        "kind": "photo",
+        "photo_id": photo_id,
+        "caption": caption
+    }
+    await message.answer_photo(
+        photo=photo_id,
+        caption=(caption + PROMO_TEXT).strip(),
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="✅ Send Broadcast", callback_data="broadcast_send")],
+            [InlineKeyboardButton(text="❌ Cancel", callback_data="broadcast_cancel")]
+        ])
+    )
+
+
+@router.callback_query(F.data == "broadcast_cancel")
+async def broadcast_cancel(call: CallbackQuery):
+    if not is_admin(call.from_user.id):
+        await call.answer("⛔ Admin only.", show_alert=True)
+        return
+    states.pop(call.from_user.id, None)
+    await call.message.answer("❌ Broadcast cancelled.", reply_markup=main_menu(call.from_user.id))
+    await call.answer("Cancelled.")
+
+
+@router.callback_query(F.data == "broadcast_send")
+async def broadcast_send(call: CallbackQuery):
+    if not is_admin(call.from_user.id):
+        await call.answer("⛔ Admin only.", show_alert=True)
+        return
+    state = states.get(call.from_user.id)
+    if not state or state.get("step") != "broadcast_confirm":
+        await call.answer("No broadcast is waiting.", show_alert=True)
         return
 
-    emojis = []
+    # Freeze state to prevent accidental double-click sends.
+    payload = dict(state)
+    states.pop(call.from_user.id, None)
+    await call.answer("Broadcast started. Please wait.")
+    status_message = await call.message.answer("⏳ Broadcast is running...")
 
-    for row in rows:
-        emojis.extend(row[0].split(","))
+    bots = await get_all_bots()
+    success = 0
+    failed = 0
+    total = 0
 
-    if not emojis:
-        return
+    for bot_id, owner_id, encrypted, username, enabled in bots:
+        try:
+            token = decrypt_token(encrypted)
+            sender = Bot(
+                token=token,
+                default=DefaultBotProperties(parse_mode=ParseMode.HTML)
+            )
+        except Exception:
+            logger.exception("Cannot decrypt broadcast bot %s", bot_id)
+            failed += 1
+            continue
 
-    emoji = random.choice(emojis)
+        try:
+            # Subscribers must have started that specific child bot.
+            subscribers = await db_fetchall(
+                "SELECT user_id FROM bot_subscribers WHERE bot_id=?",
+                (bot_id,)
+            )
+            destinations = {str(row[0]) for row in subscribers}
 
-    try:
-        await message.bot.set_message_reaction(
-            chat_id=message.chat.id,
-            message_id=message.message_id,
-            reaction=[
-                ReactionTypeEmoji(
-                    type="emoji",
-                    emoji=emoji
-                )
-            ]
-        )
+            # Broadcast to all configured active channels/groups.
+            configured = await db_fetchall("""
+                SELECT chat_id FROM channels
+                WHERE bot_id=? AND enabled=1
+            """, (bot_id,))
+            destinations.update(str(row[0]) for row in configured)
 
-    except TelegramAPIError as e:
-        logger.warning("Main bot reaction failed: %s", e)
+            for destination in destinations:
+                total += 1
+                try:
+                    if payload["kind"] == "photo":
+                        caption = (payload.get("caption", "") + PROMO_TEXT).strip()
+                        await sender.send_photo(
+                            chat_id=int(destination),
+                            photo=payload["photo_id"],
+                            caption=caption[:1024] if caption else PROMO_TEXT.strip()
+                        )
+                    else:
+                        text = payload["text"] + PROMO_TEXT
+                        await sender.send_message(
+                            chat_id=int(destination),
+                            text=text
+                        )
+                    success += 1
+                except (TelegramAPIError, ValueError) as exc:
+                    failed += 1
+                    logger.warning(
+                        "Broadcast failed bot=%s target=%s: %s",
+                        bot_id, destination, exc
+                    )
+                await asyncio.sleep(0.05)
+        finally:
+            await sender.session.close()
+
+    await status_message.edit_text(
+        "📊 <b>BROADCAST FINISHED</b>\n\n"
+        f"✅ Successful: {success}\n"
+        f"❌ Failed: {failed}\n"
+        f"📨 Total targets: {total}\n\n"
+        "👉 @kalid_reactionbot 👈"
+    )
 
 
-# =============== HELP ===============
+# ================= HELP / HOME / ADMIN =================
 
 @router.message(Command("help"))
 async def help_command(message: Message):
     if not await allow_message(message):
         return
-
     await message.answer(
-        "📖 <b>KALID MULTI-BOT MAKER HELP</b>\n\n"
+        "📖 <b>KALID REACTION BOT MAKER HELP</b>\n\n"
         "1. Create a bot using @BotFather.\n"
         "2. Add its token here.\n"
-        "3. Open My Bots.\n"
-        "4. Select Manage.\n"
-        "5. Add your channel.\n"
-        "6. Select reactions.\n\n"
-        "⚠️ Add your created bot as a channel administrator.\n"
-        "Telegram bots can send one reaction per message."
+        "3. Open My Bots and select Manage.\n"
+        "4. Add a channel or group where the bot is admin.\n"
+        "5. Select reactions.\n\n"
+        "For private broadcast messages, users must first press /start "
+        "in each child bot."
     )
 
 
-# =============== HOME ===============
+@router.callback_query(F.data == "help")
+async def help_button(call: CallbackQuery):
+    if not await allow_callback(call):
+        return
+    await call.message.answer(
+        "📖 <b>HELP</b>\n\n"
+        "Create a bot with @BotFather, add its token, then add your "
+        "channel or group and choose reaction emojis.\n"
+        "The child bot must be an administrator in each destination."
+    )
+    await call.answer()
+
 
 @router.callback_query(F.data == "home")
 async def home(call: CallbackQuery):
     if not await allow_callback(call):
         return
-
     states.pop(call.from_user.id, None)
-
     await call.message.answer(
-        "🏠 <b>KALID MULTI-BOT MAKER</b>",
-        reply_markup=main_menu()
+        "🏠 <b>KALID REACTION BOT MAKER</b>",
+        reply_markup=main_menu(call.from_user.id)
     )
-
     await call.answer()
 
 
-# =============== ADMIN ===============
-
 @router.message(Command("admin"))
 async def admin_panel(message: Message):
-    if message.from_user.id not in ADMIN_IDS:
+    if not is_admin(message.from_user.id):
         await message.answer("⛔ Admin only.")
         return
-
     if not await allow_message(message):
         return
-
-    async with db_lock:
-        with sqlite3.connect(DB_PATH) as con:
-            users = con.execute(
-                "SELECT COUNT(*) FROM users"
-            ).fetchone()[0]
-
-            bots = con.execute(
-                "SELECT COUNT(*) FROM bots"
-            ).fetchone()[0]
-
-            channels = con.execute(
-                "SELECT COUNT(*) FROM channels"
-            ).fetchone()[0]
-
+    users = (await db_fetchall("SELECT COUNT(*) FROM users"))[0][0]
+    bots = (await db_fetchall("SELECT COUNT(*) FROM bots"))[0][0]
+    destinations = (await db_fetchall("SELECT COUNT(*) FROM channels"))[0][0]
+    subscribers = (await db_fetchall("SELECT COUNT(*) FROM bot_subscribers"))[0][0]
     await message.answer(
         "👨‍💻 <b>ADMIN PANEL</b>\n\n"
-        f"👥 Users: {users}\n"
-        f"🤖 Created Bots: {bots}\n"
-        f"📢 Connected Channels: {channels}"
+        f"👥 Users: {users}\n🤖 Created Bots: {bots}\n"
+        f"📢 Channels / Groups: {destinations}\n"
+        f"🔔 Child-bot subscribers: {subscribers}",
+        reply_markup=main_menu(message.from_user.id)
     )
 
 
-# =============== MAIN BOT RUNNER ===============
+# ================= RUNNER / FASTAPI =================
 
 async def run_bot():
     if not BOT_TOKEN:
         raise RuntimeError("BOT_TOKEN is missing!")
-
     bot = Bot(
         token=BOT_TOKEN,
-        default=DefaultBotProperties(
-            parse_mode=ParseMode.HTML
-        )
+        default=DefaultBotProperties(parse_mode=ParseMode.HTML)
     )
-
     try:
-        await bot.delete_webhook(
-            drop_pending_updates=True
-        )
-
+        await bot.delete_webhook(drop_pending_updates=True)
         await start_saved_bots()
-
         await dp.start_polling(bot)
-
     finally:
         for bot_id in list(running_bots.keys()):
             await stop_child_bot(bot_id)
-
         await bot.session.close()
 
-
-# =============== FASTAPI ===============
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     init_db()
-
     task = asyncio.create_task(run_bot())
-
     yield
-
     task.cancel()
-
     try:
         await task
     except asyncio.CancelledError:
@@ -1413,7 +1163,9 @@ app = FastAPI(lifespan=lifespan)
 async def health():
     return {
         "status": "online",
-        "service": "Kalid Multi-Bot Maker",
+        "service": "Kalid ReactionBot Maker",
         "multi_bot": True,
-        "reaction_bot": True
+        "reaction_bot": True,
+        "broadcast": True,
+        "group_reactions": True
     }
