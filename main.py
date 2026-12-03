@@ -11,7 +11,8 @@ from aiogram import Bot, Dispatcher, Router, F
 from aiogram.filters import CommandStart, Command
 from aiogram.types import (
     Message, CallbackQuery, InlineKeyboardMarkup,
-    InlineKeyboardButton, ReactionTypeEmoji
+    InlineKeyboardButton, ReactionTypeEmoji, ReplyKeyboardMarkup,
+    KeyboardButton, KeyboardButtonRequestChat, ChatShared, BotCommand
 )
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode, ChatType
@@ -299,6 +300,10 @@ async def allow_callback(call):
 def main_menu(user_id=None):
     rows = [
         [InlineKeyboardButton(text="🤖 Create New Bot", callback_data="create")],
+        [
+            InlineKeyboardButton(text="🤖 Channel React Bot", callback_data="reactbots:channel"),
+            InlineKeyboardButton(text="👥 Group React Bot", callback_data="reactbots:group")
+        ],
         [InlineKeyboardButton(text="📋 My Bots", callback_data="mybots")],
         [InlineKeyboardButton(text="🔑 Add Bot Token", callback_data="addtoken")],
         [InlineKeyboardButton(text="⚙️ Manage Bots", callback_data="mybots")],
@@ -309,6 +314,53 @@ def main_menu(user_id=None):
             text="📢 Broadcast to All Bots", callback_data="broadcast"
         )])
     return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def react_bot_picker_keyboard(kind, bots):
+    rows = []
+    for bot_id, username, enabled in bots:
+        rows.append([InlineKeyboardButton(
+            text=f"🤖 @{username} {'🟢' if enabled else '🔴'}",
+            callback_data=f"reactbot:{kind}:{bot_id}"
+        )])
+    rows.append([InlineKeyboardButton(text="🏠 Main Menu", callback_data="home")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def destination_slots_keyboard(kind, bot_id):
+    rows = []
+    for row_start in range(1, 21, 4):
+        row = []
+        for slot in range(row_start, min(row_start + 4, 21)):
+            row.append(InlineKeyboardButton(
+                text=f"Add ({slot})",
+                callback_data=f"slot:{kind}:{bot_id}:{slot}"
+            ))
+        rows.append(row)
+    rows.append([InlineKeyboardButton(
+        text="➕ Add React Faster",
+        callback_data=f"fastslot:{kind}:{bot_id}"
+    )])
+    rows.append([InlineKeyboardButton(
+        text="⬅️ Back to Bots", callback_data=f"reactbots:{kind}"
+    )])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def chat_request_keyboard(kind, request_id):
+    is_channel = kind == "channel"
+    label = "📢 Select Channel" if is_channel else "👥 Select Group"
+    request = KeyboardButtonRequestChat(
+        request_id=request_id,
+        chat_is_channel=is_channel,
+        user_is_administrator=True
+    )
+    return ReplyKeyboardMarkup(
+        keyboard=[[KeyboardButton(text=label, request_chat=request)]],
+        resize_keyboard=True,
+        one_time_keyboard=True,
+        input_field_placeholder=label
+    )
 
 
 def bot_keyboard(bot_id, enabled):
@@ -378,6 +430,10 @@ async def start_child_bot(bot_id, token):
     try:
         await bot.get_me()
         await bot.delete_webhook(drop_pending_updates=True)
+        await bot.set_my_commands([
+            BotCommand(command="start", description="Start the bot"),
+            BotCommand(command="help", description="How to use this bot")
+        ])
         child_dp = Dispatcher()
         child_router = Router()
 
@@ -387,6 +443,15 @@ async def start_child_bot(bot_id, token):
                 await add_subscriber(bot_id, message.from_user.id)
             await message.answer(
                 "👋 Welcome! You are now subscribed to updates from this bot."
+            )
+
+        @child_router.message(Command("help"))
+        async def child_help(message: Message):
+            await message.answer(
+                "📖 <b>HELP</b>\\n\\n"
+                "This bot reacts to posts in its connected channels and "
+                "messages in its connected groups.\\n"
+                "Use /start to subscribe to owner updates."
             )
 
         @child_router.channel_post()
@@ -469,6 +534,183 @@ async def verify(call: CallbackQuery):
         await call.answer("Verified!")
     else:
         await call.answer("Join all five channels first.", show_alert=True)
+
+
+# ================= CHANNEL / GROUP REACT SLOT SELECTOR =================
+
+@router.callback_query(F.data.startswith("reactbots:"))
+async def choose_react_bot_type(call: CallbackQuery):
+    if not await allow_callback(call):
+        return
+    kind = call.data.split(":", 1)[1]
+    if kind not in ("channel", "group"):
+        await call.answer("Invalid selection.", show_alert=True)
+        return
+    bots = await get_user_bots(call.from_user.id)
+    if not bots:
+        await call.message.answer(
+            "📭 First add your reaction bot token using 🔑 Add Bot Token."
+        )
+        await call.answer()
+        return
+    title = "CHANNEL REACT BOT" if kind == "channel" else "GROUP REACT BOT"
+    await call.message.answer(
+        f"🤖 <b>{title}</b>\\n\\nChoose the bot you want to configure:",
+        reply_markup=react_bot_picker_keyboard(kind, bots)
+    )
+    await call.answer()
+
+
+@router.callback_query(F.data.startswith("reactbot:"))
+async def open_destination_slots(call: CallbackQuery):
+    if not await allow_callback(call):
+        return
+    try:
+        _, kind, bot_id_text = call.data.split(":")
+        bot_id = int(bot_id_text)
+    except (ValueError, TypeError):
+        await call.answer("Invalid bot.", show_alert=True)
+        return
+    if kind not in ("channel", "group"):
+        await call.answer("Invalid destination type.", show_alert=True)
+        return
+    record = await get_bot_record(bot_id, call.from_user.id)
+    if not record:
+        await call.answer("This bot does not belong to you.", show_alert=True)
+        return
+    if bot_id not in running_bots:
+        await call.answer("Start this bot first.", show_alert=True)
+        return
+    await call.message.answer(
+        f"🤖 <b>@{record[3]}</b>\\n\\n"
+        "Choose one of the 20 Add buttons. Each button opens Telegram's "
+        "chat selector so you can choose your own channel or group.\\n"
+        "The selected chat must be one where you are an administrator.",
+        reply_markup=destination_slots_keyboard(kind, bot_id)
+    )
+    await call.answer()
+
+
+async def request_destination_selection(call: CallbackQuery, kind: str, bot_id: int, slot: int):
+    record = await get_bot_record(bot_id, call.from_user.id)
+    if not record:
+        await call.answer("This bot does not belong to you.", show_alert=True)
+        return
+    if bot_id not in running_bots:
+        await call.answer("Start this bot first.", show_alert=True)
+        return
+    existing_destinations = await get_channels(call.from_user.id, bot_id)
+    if len(existing_destinations) >= 20:
+        await call.answer("This bot already has 20 channels/groups. Delete one first.", show_alert=True)
+        return
+
+    request_id = random.randint(100000, 2_000_000_000)
+    states[call.from_user.id] = {
+        "step": "await_chat_shared",
+        "bot_id": bot_id,
+        "kind": kind,
+        "slot": slot,
+        "request_id": request_id
+    }
+    target = "channel" if kind == "channel" else "group"
+    await call.message.answer(
+        f"📌 <b>Add ({slot if slot else 'Faster'})</b>\\n\\n"
+        f"Press the button below and select the {target} you own/manage. "
+        "Telegram will only show chats where your account is an administrator.",
+        reply_markup=chat_request_keyboard(kind, request_id)
+    )
+    await call.answer("Select your chat below.")
+
+
+@router.callback_query(F.data.startswith("slot:"))
+async def select_destination_slot(call: CallbackQuery):
+    if not await allow_callback(call):
+        return
+    try:
+        _, kind, bot_id_text, slot_text = call.data.split(":")
+        bot_id, slot = int(bot_id_text), int(slot_text)
+    except (ValueError, TypeError):
+        await call.answer("Invalid slot.", show_alert=True)
+        return
+    if kind not in ("channel", "group") or not 1 <= slot <= 20:
+        await call.answer("Invalid slot.", show_alert=True)
+        return
+    await request_destination_selection(call, kind, bot_id, slot)
+
+
+@router.callback_query(F.data.startswith("fastslot:"))
+async def fast_destination_slot(call: CallbackQuery):
+    if not await allow_callback(call):
+        return
+    try:
+        _, kind, bot_id_text = call.data.split(":")
+        bot_id = int(bot_id_text)
+    except (ValueError, TypeError):
+        await call.answer("Invalid bot.", show_alert=True)
+        return
+    if kind not in ("channel", "group"):
+        await call.answer("Invalid destination type.", show_alert=True)
+        return
+    await request_destination_selection(call, kind, bot_id, 0)
+
+
+@router.message(F.chat_shared)
+async def receive_selected_chat(message: Message):
+    user_id = message.from_user.id
+    state = states.get(user_id)
+    shared = message.chat_shared
+    if not state or state.get("step") != "await_chat_shared":
+        await message.answer("No active channel/group selection. Start again.")
+        return
+    if shared.request_id != state.get("request_id"):
+        await message.answer("This selection request has expired. Please try again.")
+        return
+
+    bot_id = state["bot_id"]
+    kind = state["kind"]
+    record = await get_bot_record(bot_id, user_id)
+    if not record or bot_id not in running_bots:
+        states.pop(user_id, None)
+        await message.answer("❌ Your bot is not running. Start it and try again.")
+        return
+
+    child_bot = running_bots[bot_id]["bot"]
+    try:
+        chat = await child_bot.get_chat(shared.chat_id)
+        me = await child_bot.get_me()
+        member = await child_bot.get_chat_member(chat.id, me.id)
+
+        if member.status not in ("administrator", "creator"):
+            await message.answer(
+                "❌ This bot is not an administrator in the selected chat. "
+                "Make it an administrator, then select the chat again."
+            )
+            return
+
+        expected = ChatType.CHANNEL if kind == "channel" else (ChatType.GROUP, ChatType.SUPERGROUP)
+        valid_type = chat.type == expected if kind == "channel" else chat.type in expected
+        if not valid_type:
+            await message.answer(
+                "❌ You selected the wrong chat type. Please choose a "
+                + ("channel." if kind == "channel" else "group.")
+            )
+            return
+
+        state["channel"] = str(chat.id)
+        state["channel_title"] = chat.title or str(chat.id)
+        state["step"] = "emoji"
+        state["selected"] = []
+        await message.answer(
+            f"✅ Selected: <b>{chat.title or chat.id}</b>\\n"
+            "Now choose the reactions:",
+            reply_markup=emoji_menu([])
+        )
+    except TelegramAPIError as exc:
+        logger.warning("Chat selection verification failed: %s", exc)
+        await message.answer(
+            "❌ I could not access this chat. Add the child bot as an "
+            "administrator with permission to manage reactions, then try again."
+        )
 
 
 # ================= CREATE / ADD TOKEN =================
@@ -1135,6 +1377,11 @@ async def run_bot():
         default=DefaultBotProperties(parse_mode=ParseMode.HTML)
     )
     try:
+        await bot.set_my_commands([
+            BotCommand(command="start", description="Start Kalid ReactionBot Maker"),
+            BotCommand(command="help", description="How to use the maker"),
+            BotCommand(command="admin", description="Owner statistics")
+        ])
         await bot.delete_webhook(drop_pending_updates=True)
         await start_saved_bots()
         await dp.start_polling(bot)
